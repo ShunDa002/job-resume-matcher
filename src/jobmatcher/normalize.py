@@ -1,30 +1,78 @@
 from __future__ import annotations
 import re
+from urllib.parse import urlparse
 from .models import JobRecord, Salary
-from .util import normalize_text,extract_url,sha256_data,normalize_key
+from .util import (
+    JOBSTREET_HOST_RE,
+    MAUKERJA_HOST_RE,
+    extract_job_id,
+    extract_url,
+    normalize_key,
+    normalize_text,
+    sha256_data,
+)
+
+_PRIMARY_EMPLOYMENT_TYPES = (
+    "full_time",
+    "part_time",
+    "contract",
+    "internship",
+    "temporary",
+    "freelance",
+)
+
+def _normalize_employment_type(value:str)->str:
+    if "," in value:
+        parts=[p for item in value.split(",") if (p:=normalize_key(item))]
+        for part in parts:
+            if part in _PRIMARY_EMPLOYMENT_TYPES:
+                return part
+        if parts:
+            return parts[0]
+    return normalize_key(value)
 
 def parse_salary(value:str|None)->Salary:
-    if not value or normalize_text(value).lower() in {"not disclosed","","n/a"}: return Salary()
+    if not value or normalize_text(value).lower() in {"not disclosed","undisclosed","","n/a"}: return Salary()
     text=normalize_text(value)
-    nums=[float(x.replace(",","")) for x in re.findall(r"(?:\$|sgd\s*)?([0-9][0-9,]*(?:\.[0-9]+)?)",text,re.I)]
-    currency="SGD" if "$" in text or "sgd" in text.lower() else None
-    period="month" if "month" in text.lower() else "year" if "year" in text.lower() else None
+    lower=text.lower()
+    nums=[float(x.replace(",","")) for x in re.findall(r"(?:\$|sgd\s*|myr\s*|rm\s*)?([0-9][0-9,]*(?:\.[0-9]+)?)",text,re.I)]
+    if "$" in text or "sgd" in lower:
+        currency="SGD"
+    elif "myr" in lower or re.search(r"\brm(?:\b|\d)",lower):
+        currency="MYR"
+    else:
+        currency=None
+    if "month" in lower:
+        period="month"
+    elif "year" in lower:
+        period="year"
+    elif "hour" in lower:
+        period="hour"
+    elif "week" in lower:
+        period="week"
+    elif re.search(r"\b(?:day|daily)\b",lower):
+        period="day"
+    else:
+        period=None
     return Salary(disclosed=bool(nums),currency=currency,period=period,minimum=nums[0] if nums else None,maximum=nums[1] if len(nums)>1 else (nums[0] if nums else None))
 
 def normalize_job(raw:dict)->JobRecord:
     url=extract_url(raw.get("source_url") or raw.get("job_url") or raw.get("joburl"))
     raw_source=raw.get("source")
     if not raw_source:
-        if url and "sg.jobstreet.com" in url:
+        host=urlparse(url).netloc.lower() if url else ""
+        if host=="sg.jobstreet.com":
             raw_source="jobstreet_sg"
-        elif url and "jobstreet.com" in url:
+        elif JOBSTREET_HOST_RE.match(host):
             raw_source="jobstreet"
+        elif MAUKERJA_HOST_RE.match(host):
+            raw_source="maukerja"
         else:
             raw_source="unknown"
     source=normalize_key(raw_source)
     source_job_id=str(raw.get("source_job_id") or "").strip() or None
     if not source_job_id and url:
-        m=re.search(r"/job/(\d+)",url); source_job_id=m.group(1) if m else None
+        source_job_id=extract_job_id(url)
     title=normalize_text(raw.get("normalized_title") or raw.get("title") or "Untitled job")
     company=normalize_text(raw.get("normalized_company") or raw.get("company") or "Unknown company")
     description=normalize_text(raw.get("description") or "")
@@ -38,6 +86,7 @@ def normalize_job(raw:dict)->JobRecord:
         if any(k in combined for k in (
             "singapore","sg.jobstreet","_sg",".sg",
             "west region","central region","east region","north region","north-east region",
+            "outram","queenstown","pasir ris","changi",
             "tuas","jurong","raffles place","bukit batok","pasir panjang",
             "rochor","marine parade","toa payoh","kaki bukit","chinatown","braddell"
         )):
@@ -46,7 +95,7 @@ def normalize_job(raw:dict)->JobRecord:
             country="MY"
         else:
             country="SG"
-    emp_type=normalize_key(raw.get("employment_type") or raw.get("work_type") or "full_time")
+    emp_type=_normalize_employment_type(raw.get("employment_type") or raw.get("work_type") or "full_time")
     payload={"source":source,"source_job_id":source_job_id,"title":title,"company":company,"description":description,"location":location_text or raw.get("location")}
     content_hash=sha256_data(payload)
     if not job_id: job_id="job-"+content_hash.split(":",1)[1][:20]

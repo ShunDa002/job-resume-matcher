@@ -1,17 +1,19 @@
-"""Scrape job listings from JobStreet (Singapore) via Muse's cloud browser.
+"""Scrape job listings from JobStreet and Maukerja via an agent-driven browser.
 
 Architecture
 -----------
 The scraper used to drive a local Chromium with Playwright. That path is
 gone: this machine's egress proxy denies sg.jobstreet.com (HTTP 403), so a
-local browser can never load the site here, while Muse's cloud browser
-reaches it fine. There is no library or CLI the tool can use to drive the
-cloud browser — it is driven by the agent through the browser task — so
+local browser can never load JobStreet here, while an agent-driven browser
+(e.g. Muse's cloud browser for JobStreet, or Playwright MCP / cloud browser
+for Maukerja) reaches it fine. There is no library or CLI the tool uses to
+drive the browser — it is driven by the agent through the browser task — so
 this module is the *contract* between the tool and that browser task:
 
-1. :func:`build_scrape_brief` produces the exact task text the cloud
-   browser runs: search URL, page count, per-listing instructions, and
-   the record schema. The brief is the reproducible scrape definition.
+1. :func:`build_scrape_brief` produces the exact task text the browser runs:
+   search URL, page count, site-specific per-listing instructions (JobStreet
+   or Maukerja), and the record schema. The brief is the reproducible scrape
+   definition.
 2. The browser returns the records as a JSON array.
 3. :func:`import_browser_records` validates those records
    (:func:`validate_records`), writes them as JSONL + JSON in the format
@@ -33,82 +35,209 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import re
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Literal, TypedDict
+from urllib.parse import urlparse
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
-)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from .util import SupportedJobSite, detect_job_site, extract_job_id
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_URL = (
-    "https://sg.jobstreet.com/AI-jobs/full-time?pos=1&source=RECENT"
+DEFAULT_URL = "https://sg.jobstreet.com/AI-jobs/full-time?pos=1&source=RECENT"
+MAUKERJA_DEFAULT_URL = (
+    "https://www.maukerja.my/en/jobsearch/ai-jobs-in-singapore?created=now-1d"
+)
+SITE_DEFAULT_URLS: dict[SupportedJobSite, str] = {
+    "jobstreet": DEFAULT_URL,
+    "maukerja": MAUKERJA_DEFAULT_URL,
+}
+
+_MAUKERJA_BRIEF_NOTES = (
+    "Maukerja-specific instructions:\n"
+    '- Each listing card is <mkrb-job-card id="website_search-<id>"> with an '
+    'open Shadow DOM (a[slot="title"], [slot="company"], [slot="job-types"], '
+    '[slot="locations"]).\n'
+    '- Record job_url from the card\'s a[slot="title"] href '
+    "(https://www.maukerja.my/en/job/<id>-<slug>), NOT the search-page "
+    "address bar URL containing ?curentJobId=...\n"
+    "- Clicking a card updates ?curentJobId=<id> immediately while the "
+    "right-hand detail pane reloads asynchronously "
+    "(GET .../v3/jobs/job/read/...). Wait until the detail pane's title and "
+    "company update to match the clicked card (or the read request finishes) "
+    "before reading it.\n"
+    '- Do NOT click "Read More", "View Salary", or "Show Salary" — they open '
+    "a sign-in modal. The full job description is already in the detail pane "
+    'DOM above "Read More". Read salary from the card\'s Shadow DOM '
+    '[aria-hidden="true"] text (e.g. "SGD3,300 - SGD3,800 Per Month" or '
+    '"Undisclosed").\n'
+    "- Extract the description container's full innerText (excluding the "
+    '"Job Description" heading and "Read More" button) rather than only '
+    "<p>/<li> elements, because some postings render inside plain <div> "
+    "blocks.\n"
+    '- Prefer the detail pane\'s "Working Location" entry for location (it '
+    'includes the country), falling back to the card\'s [slot="locations"].\n'
+    "- If a card shows multiple work-type links (e.g. "
+    '"Full Time, Work from Home"), record them comma-separated or record the '
+    "primary employment type.\n"
+    "- Set role_classification to null when the detail pane does not display "
+    "a category/classification (do not omit the field).\n"
+    '- Paginate with the "Go to next page" button and stop when it becomes '
+    "disabled (it remains in the DOM on the final page). If a new page "
+    "auto-opens its first listing in the detail pane, still record every "
+    "card in order.\n"
 )
 
-RECORD_FIELDS = (
-    "page",
-    "page_job_index",
-    "total_job_index",
-    "title",
-    "company",
-    "location",
-    "salary",
-    "work_type",
-    "role_classification",
-    "job_url",
-    "description",
-)
 
-# Fields that must be non-empty strings; the rest may be None (the
-# listing simply did not state them) or a string.
-_REQUIRED_TEXT_FIELDS = ("title", "company", "job_url")
-_JOB_URL_RE = re.compile(r"^https://sg\.jobstreet\.com/job/(\d+)")
+class ValidationIssue(TypedDict):
+    index: int
+    severity: Literal["error", "warning"]
+    message: str
+
+
+def detect_site(url: Any) -> SupportedJobSite | None:
+    """Return the supported job site for an https URL, or ``None``."""
+    if not isinstance(url, str):
+        return None
+    return detect_job_site(url)
+
+
+def _parse_job_url(job_url: Any) -> tuple[SupportedJobSite, str] | None:
+    if not isinstance(job_url, str):
+        return None
+    raw = job_url.strip()
+    site = detect_job_site(raw)
+    if site is None:
+        return None
+    job_id = extract_job_id(raw, anchored=True)
+    if job_id is None:
+        return None
+    return site, job_id
+
+
+def _job_id(job_url: Any) -> str | None:
+    parsed = _parse_job_url(job_url)
+    return parsed[1] if parsed is not None else None
+
+
+class ScrapedJobRecord(BaseModel):
+    """Single job record returned by the browser scrape task."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    page: int = Field(ge=1, description="the search page number (1-based)")
+    page_job_index: int = Field(
+        ge=1, description="the listing's position on its page (1-based)"
+    )
+    total_job_index: int = Field(
+        ge=1, description="running count across all pages (1-based)"
+    )
+    title: str = Field(description="the job title from the detail pane")
+    company: str = Field(description="the employer name from the detail pane")
+    location: str | None = Field(description="the location from the detail pane")
+    salary: str | None = Field(
+        description=(
+            'the salary shown for the listing, or "Not Disclosed" / '
+            '"Undisclosed" if none is shown'
+        )
+    )
+    work_type: str | None = Field(description='e.g. "Full time"')
+    role_classification: str | None = Field(
+        description="the classification from the detail pane, or null if not shown"
+    )
+    job_url: str = Field(
+        description=(
+            "the listing's full canonical link "
+            "(e.g. https://sg.jobstreet.com/job/<id>... or "
+            "https://www.maukerja.my/en/job/<id>-<slug>)"
+        )
+    )
+    description: str | None = Field(
+        description=(
+            "the full job description text from the detail pane. "
+            "If the detail pane shows a security check or an external "
+            "application page instead of a description, record exactly what the "
+            "pane shows."
+        )
+    )
+
+    @field_validator("title", "company", "job_url")
+    @classmethod
+    def _non_empty_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must be a non-empty string")
+        return value
+
+    @field_validator("job_url")
+    @classmethod
+    def _valid_job_url(cls, value: str) -> str:
+        if _parse_job_url(value) is None:
+            raise ValueError(
+                f"is not a supported JobStreet or Maukerja job link: {value!r}"
+            )
+        return value
+
+
+RECORD_FIELDS: tuple[str, ...] = tuple(ScrapedJobRecord.model_fields)
 
 
 def build_scrape_brief(
     target_url: str = DEFAULT_URL,
-    max_pages: Optional[int] = 1,
+    max_pages: int | None = 1,
 ) -> str:
-    """Build the exact task text the cloud browser runs for a scrape.
+    """Build the exact task text the browser runs for a scrape.
 
-    ``max_pages`` of 0 or None means "all pages, until the Next button
-    disappears". The brief is deterministic for a given URL and page
+    Supports both JobStreet and Maukerja search URLs (auto-detected from
+    ``target_url``). ``max_pages`` of 0 or None means "all pages, until
+    pagination ends". The brief is deterministic for a given URL and page
     count, so a scrape is reproducible from the brief alone.
     """
-    pages = (
-        "all pages, until the Next button disappears"
-        if not max_pages
-        else f"{max_pages} page(s)"
+    if max_pages is not None and max_pages < 0:
+        raise ValueError(f"max_pages must be >= 0 or None, got {max_pages}")
+    site = detect_site(target_url)
+    if site is None:
+        raise ValueError(
+            "Unsupported search URL (expected an https JobStreet or Maukerja "
+            f"URL): {target_url!r}"
+        )
+
+    clean_url = target_url.strip()
+    if site == "maukerja":
+        header = "Scrape Maukerja search results in the browser."
+        unlimited_pages = (
+            'all pages, until the "Go to next page" button is disabled or disappears'
+        )
+        site_notes = f"\n{_MAUKERJA_BRIEF_NOTES}"
+    else:
+        host = urlparse(clean_url).netloc.lower()
+        header = (
+            "Scrape JobStreet Singapore search results in the cloud browser."
+            if host == "sg.jobstreet.com"
+            else "Scrape JobStreet search results in the cloud browser."
+        )
+        unlimited_pages = "all pages, until the Next button disappears"
+        site_notes = ""
+
+    pages = unlimited_pages if not max_pages else f"{max_pages} page(s)"
+    field_lines = "\n".join(
+        f"- {name}: {info.description}"
+        for name, info in ScrapedJobRecord.model_fields.items()
     )
     return (
-        "Scrape JobStreet Singapore search results in the cloud browser.\n"
+        f"{header}\n"
         "\n"
-        f"Search URL: {target_url}\n"
+        f"Search URL: {clean_url}\n"
         f"Pages to scrape: {pages}\n"
         "\n"
         "For each search-results page, open every job listing card one by "
         "one, wait for the detail pane to load, and record the job. Do not "
         "sign in, do not apply to anything, do not go beyond the requested "
         "pages.\n"
+        f"{site_notes}"
         "\n"
         "For each job record exactly these fields:\n"
-        "- page: the search page number (1-based)\n"
-        "- page_job_index: the listing's position on its page (1-based)\n"
-        "- total_job_index: running count across all pages (1-based)\n"
-        "- title: the job title from the detail pane\n"
-        "- company: the employer name from the detail pane\n"
-        "- location: the location from the detail pane\n"
-        '- salary: the salary from the detail pane, or "Not Disclosed" if '
-        "none is shown\n"
-        '- work_type: e.g. "Full time"\n'
-        "- role_classification: the classification from the detail pane\n"
-        "- job_url: the listing's full link "
-        "(https://sg.jobstreet.com/job/<id>...)\n"
-        "- description: the full job description text from the detail pane. "
-        "If the detail pane shows a security check or an external "
-        "application page instead of a description, record exactly what the "
-        "pane shows.\n"
+        f"{field_lines}\n"
         "\n"
         "If the same job appears twice on a page, record both cards as "
         "separate records.\n"
@@ -121,14 +250,26 @@ def build_scrape_brief(
     )
 
 
-def _job_id(job_url: Any) -> Optional[str]:
-    if not isinstance(job_url, str):
-        return None
-    m = _JOB_URL_RE.match(job_url.strip())
-    return m.group(1) if m else None
+def _format_validation_error(exc: ValidationError) -> str:
+    missing = [
+        str(err["loc"][0])
+        for err in exc.errors()
+        if err["type"] == "missing" and err["loc"]
+    ]
+    if missing:
+        return f"missing fields {missing}; dropped"
+    parts = [
+        f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
+        if err["loc"]
+        else err["msg"]
+        for err in exc.errors()
+    ]
+    return "; ".join(parts) + "; dropped"
 
 
-def validate_records(records: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+def validate_records(
+    records: Any,
+) -> tuple[list[dict[str, Any]], list[ValidationIssue]]:
     """Validate browser-returned records against the ingest schema.
 
     Returns ``(kept, issues)``. ``kept`` holds the records that are safe
@@ -141,66 +282,80 @@ def validate_records(records: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str,
     if not isinstance(records, list):
         raise ValueError("Scraped records must be a JSON array (a list of jobs).")
 
-    kept: List[Dict[str, Any]] = []
-    issues: List[Dict[str, str]] = []
-    seen_ids: Dict[str, int] = {}
+    kept: list[dict[str, Any]] = []
+    issues: list[ValidationIssue] = []
+    seen_ids: dict[tuple[SupportedJobSite, str], int] = {}
 
     for idx, rec in enumerate(records):
         if not isinstance(rec, dict):
-            issues.append({"index": idx, "severity": "error",
-                           "message": "record is not an object; dropped"})
+            issues.append(
+                {
+                    "index": idx,
+                    "severity": "error",
+                    "message": "record is not an object; dropped",
+                }
+            )
             continue
 
-        missing = [f for f in RECORD_FIELDS if f not in rec]
-        if missing:
-            issues.append({"index": idx, "severity": "error",
-                           "message": f"missing fields {missing}; dropped"})
+        try:
+            validated = ScrapedJobRecord.model_validate(rec)
+        except ValidationError as exc:
+            issues.append(
+                {
+                    "index": idx,
+                    "severity": "error",
+                    "message": _format_validation_error(exc),
+                }
+            )
             continue
 
-        bad: List[str] = []
-        for field in ("page", "page_job_index", "total_job_index"):
-            value = rec[field]
-            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-                bad.append(f"{field} must be a positive integer, got {value!r}")
-        for field in _REQUIRED_TEXT_FIELDS:
-            value = rec[field]
-            if not isinstance(value, str) or not value.strip():
-                bad.append(f"{field} must be a non-empty string")
-        for field in ("location", "salary", "work_type", "role_classification", "description"):
-            if rec[field] is not None and not isinstance(rec[field], str):
-                bad.append(f"{field} must be a string or null")
-        job_id = _job_id(rec["job_url"])
-        if job_id is None:
-            bad.append(f"job_url is not a JobStreet job link: {rec['job_url']!r}")
-        if bad:
-            issues.append({"index": idx, "severity": "error",
-                           "message": "; ".join(bad) + "; dropped"})
-            continue
-
-        if job_id in seen_ids:
-            issues.append({"index": idx, "severity": "warning",
-                           "message": f"duplicate of record {seen_ids[job_id]} "
-                                      f"(job id {job_id}); kept, ingest dedups it"})
+        parsed_url = _parse_job_url(validated.job_url)
+        assert parsed_url is not None
+        _, job_id = parsed_url
+        if parsed_url in seen_ids:
+            issues.append(
+                {
+                    "index": idx,
+                    "severity": "warning",
+                    "message": (
+                        f"duplicate of record {seen_ids[parsed_url]} "
+                        f"(job id {job_id}); kept, ingest dedups it"
+                    ),
+                }
+            )
         else:
-            seen_ids[job_id] = idx
-        if rec["description"] is None:
-            issues.append({"index": idx, "severity": "warning",
-                           "message": "description is null; ingests as empty"})
+            seen_ids[parsed_url] = idx
+        if validated.description is None:
+            issues.append(
+                {
+                    "index": idx,
+                    "severity": "warning",
+                    "message": "description is null; ingests as empty",
+                }
+            )
         kept.append(rec)
 
     return kept, issues
 
 
-def convert_jsonl_to_json(jsonl_file: str, json_file: Optional[str] = None) -> str:
-    input_path = os.path.abspath(jsonl_file)
+def _write_json_array(records: list[Any], output_path: Path) -> None:
+    with output_path.open("w", encoding="utf-8") as out_f:
+        json.dump(records, out_f, ensure_ascii=False, indent=2)
+        out_f.write("\n")
+
+
+def convert_jsonl_to_json(
+    jsonl_file: str, json_file: str | None = None
+) -> str:
+    input_path = Path(jsonl_file).expanduser().resolve()
     output_path = (
-        os.path.abspath(json_file)
+        Path(json_file).expanduser().resolve()
         if json_file
-        else os.path.splitext(input_path)[0] + ".json"
+        else input_path.with_suffix(".json")
     )
 
-    records: List[Any] = []
-    with open(input_path, "r", encoding="utf-8") as in_f:
+    records: list[Any] = []
+    with input_path.open("r", encoding="utf-8") as in_f:
         for line_number, line in enumerate(in_f, start=1):
             stripped_line = line.strip()
             if not stripped_line:
@@ -212,52 +367,56 @@ def convert_jsonl_to_json(jsonl_file: str, json_file: Optional[str] = None) -> s
                     f"Invalid JSON in {jsonl_file} at line {line_number}: {exc.msg}"
                 ) from exc
 
-    with open(output_path, "w", encoding="utf-8") as out_f:
-        json.dump(records, out_f, ensure_ascii=False, indent=2)
-        out_f.write("\n")
+    _write_json_array(records, output_path)
+    logger.info(
+        "Converted %d records from %s to %s.", len(records), jsonl_file, output_path
+    )
+    return str(output_path)
 
-    logger.info(f"Converted {len(records)} records from {jsonl_file} to {output_path}.")
-    return output_path
 
-
-def write_records(records: List[Dict[str, Any]], output_file: str) -> Tuple[str, str]:
-    """Write validated records as JSONL plus the converted JSON.
+def write_records(
+    records: list[dict[str, Any]], output_file: str
+) -> tuple[str, str]:
+    """Write validated records directly as JSONL and JSON from memory.
 
     Returns ``(jsonl_path, json_path)``.
     """
-    output_file = os.path.abspath(os.path.expanduser(output_file))
-    output_directory = os.path.dirname(output_file)
-    if output_directory:
-        os.makedirs(output_directory, exist_ok=True)
-    with open(output_file, "w", encoding="utf-8") as out_f:
+    jsonl_path = Path(output_file).expanduser().resolve()
+    if jsonl_path.suffix.lower() == ".json":
+        raise ValueError(
+            f"output_file must not end with '.json' (would collide with JSON copy): {output_file}"
+        )
+    json_path = jsonl_path.with_suffix(".json")
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    with jsonl_path.open("w", encoding="utf-8") as out_f:
         for job in records:
             out_f.write(json.dumps(job, ensure_ascii=False) + "\n")
-    json_path = convert_jsonl_to_json(output_file)
-    return output_file, json_path
+    _write_json_array(records, json_path)
+    return str(jsonl_path), str(json_path)
 
 
-def import_browser_records(source_file: str, output_file: str) -> Dict[str, Any]:
-    """Validate records from a browser-returned JSON file and write them out.
-
-    ``source_file`` holds the JSON array the cloud browser returned.
-    Returns a summary dict: total/kept/dropped counts, the issue list,
-    and the written ``jsonl``/``json`` paths. Raises ValueError on an
-    unreadable file or a non-array payload.
-    """
-    with open(source_file, "r", encoding="utf-8") as in_f:
+def _import_with_records(
+    source_file: str, output_file: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    with Path(source_file).open("r", encoding="utf-8") as in_f:
         try:
             raw = json.load(in_f)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Invalid JSON in {source_file}: {exc.msg}") from exc
     kept, issues = validate_records(raw)
-    dropped = sum(1 for i in issues if i["severity"] == "error")
+    dropped = len(raw) - len(kept)
     jsonl_path, json_path = write_records(kept, output_file)
     for issue in issues:
         level = logger.error if issue["severity"] == "error" else logger.warning
-        level(f"Record {issue['index']}: {issue['message']}")
-    logger.info(f"Imported {len(kept)} of {len(raw)} records "
-                f"({dropped} dropped) to {json_path}.")
-    return {
+        level("Record %d: %s", issue["index"], issue["message"])
+    logger.info(
+        "Imported %d of %d records (%d dropped) to %s.",
+        len(kept),
+        len(raw),
+        dropped,
+        json_path,
+    )
+    summary: dict[str, Any] = {
         "total": len(raw),
         "kept": len(kept),
         "dropped": dropped,
@@ -265,3 +424,16 @@ def import_browser_records(source_file: str, output_file: str) -> Dict[str, Any]
         "jsonl": jsonl_path,
         "json": json_path,
     }
+    return summary, kept
+
+
+def import_browser_records(source_file: str, output_file: str) -> dict[str, Any]:
+    """Validate records from a browser-returned JSON file and write them out.
+
+    ``source_file`` holds the JSON array the cloud browser returned.
+    Returns a summary dict: total/kept/dropped counts, the issue list,
+    and the written ``jsonl``/``json`` paths. Raises ValueError on an
+    unreadable file or a non-array payload.
+    """
+    summary, _ = _import_with_records(source_file, output_file)
+    return summary

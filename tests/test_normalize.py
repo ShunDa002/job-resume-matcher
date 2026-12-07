@@ -54,3 +54,63 @@ def test_input_jobs_json_normalization():
             assert j.source == "jobstreet_sg"
             assert j.job_id.startswith("jobstreet_sg-")
 
+
+def test_maukerja_salary_variants():
+    assert parse_salary("Undisclosed").disclosed is False
+
+    sgd_monthly = parse_salary("SGD3,300 - SGD3,800 Per Month")
+    assert (sgd_monthly.disclosed, sgd_monthly.currency, sgd_monthly.minimum, sgd_monthly.maximum, sgd_monthly.period) == (
+        True, "SGD", 3300.0, 3800.0, "month"
+    )
+
+    sgd_hourly = parse_salary("SGD24 - SGD24 Per Hour")
+    assert (sgd_hourly.disclosed, sgd_hourly.currency, sgd_hourly.minimum, sgd_hourly.maximum, sgd_hourly.period) == (
+        True, "SGD", 24.0, 24.0, "hour"
+    )
+
+    rm_monthly = parse_salary("RM3,500 - RM5,000 Per Month")
+    assert (rm_monthly.disclosed, rm_monthly.currency, rm_monthly.minimum, rm_monthly.maximum, rm_monthly.period) == (
+        True, "MYR", 3500.0, 5000.0, "month"
+    )
+
+    assert parse_salary("firm 3,000 per month").currency is None
+
+
+def test_maukerja_normalization_country_and_employment_type():
+    sg_district = normalize_job({
+        "title": "Senior AI Governance Manager",
+        "company": "Prudential Plc",
+        "location": "Outram",
+        "job_url": "https://www.maukerja.my/en/job/7JBTiF6Ne0-senior-ai-governance-manager?ref=1",
+        "work_type": "Full Time, Work from Home",
+        "salary": "SGD9,000 - SGD14,000 Per Month",
+        "description": "Lead AI governance.",
+    })
+    assert sg_district.job_id == "maukerja-7JBTiF6Ne0"
+    assert sg_district.source == "maukerja"
+    assert sg_district.source_url == "https://www.maukerja.my/en/job/7JBTiF6Ne0-senior-ai-governance-manager"
+    assert sg_district.location_country_code == "SG"
+    assert sg_district.employment_type == "full_time"
+
+    my_job = normalize_job({
+        "title": "AI Engineer",
+        "company": "KL Tech",
+        "location": "Kuala Lumpur",
+        "job_url": "https://www.maukerja.my/en/job/abc123XYZ0-ai-engineer",
+        "work_type": "Work from Home, Part Time",
+        "salary": "Undisclosed",
+        "description": "Build models.",
+    })
+    assert my_job.location_country_code == "MY"
+    assert my_job.employment_type == "part_time"
+    assert my_job.salary.disclosed is False
+
+    spoofed = normalize_job({
+        "title": "Fake",
+        "company": "Evil",
+        "location": "Singapore",
+        "job_url": "https://sg.jobstreet.com.evil.com/job/123",
+        "description": "x",
+    })
+    assert spoofed.source == "unknown"
+

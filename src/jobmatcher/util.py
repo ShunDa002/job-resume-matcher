@@ -1,7 +1,18 @@
 from __future__ import annotations
 import hashlib, html, json, re
 from decimal import Decimal, ROUND_HALF_UP
+from typing import Literal
 from urllib.parse import urlparse, urlunparse
+
+SupportedJobSite = Literal["jobstreet", "maukerja"]
+
+JOBSTREET_HOST_RE = re.compile(
+    r"^(?:(?:[a-z]{2}|www)\.)?jobstreet\.com(?:\.[a-z]{2})?$"
+)
+MAUKERJA_HOST_RE = re.compile(r"^(?:www\.)?maukerja\.my$")
+
+_JOB_ID_RE = re.compile(r"/job/(\d+)")
+_MAUKERJA_JOB_ID_RE = re.compile(r"^(?:/[a-z]{2})?/job/([A-Za-z0-9]+)(?:-[^/]+)?/?$")
 
 def canonical_json(data)->str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",",":"), default=str)
@@ -21,6 +32,26 @@ def extract_url(value:str|None)->str|None:
     p=urlparse(html.unescape(raw))
     if not p.scheme or not p.netloc: return None
     return urlunparse((p.scheme,p.netloc,p.path,"","",""))
+
+def detect_job_site(url:str|None)->SupportedJobSite|None:
+    if not url: return None
+    parsed=urlparse(url.strip())
+    if parsed.scheme != "https": return None
+    host=parsed.netloc.lower()
+    if JOBSTREET_HOST_RE.match(host): return "jobstreet"
+    if MAUKERJA_HOST_RE.match(host): return "maukerja"
+    return None
+
+def extract_job_id(url:str|None,*,anchored:bool=False)->str|None:
+    if not url: return None
+    parsed=urlparse(url.strip())
+    host=parsed.netloc.lower()
+    path=parsed.path
+    if MAUKERJA_HOST_RE.match(host):
+        m=_MAUKERJA_JOB_ID_RE.match(path)
+        return m.group(1) if m else None
+    m=_JOB_ID_RE.match(path) if anchored else _JOB_ID_RE.search(path)
+    return m.group(1) if m else None
 
 def decimal_round(value)->float:
     return float(Decimal(str(value)).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP))
