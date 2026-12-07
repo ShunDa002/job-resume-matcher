@@ -1,4 +1,4 @@
-"""Scrape job listings from JobStreet and Maukerja via an agent-driven browser.
+"""Scrape job listings from JobStreet, Maukerja, and Indeed via an agent-driven browser.
 
 Architecture
 -----------
@@ -6,14 +6,17 @@ The scraper used to drive a local Chromium with Playwright. That path is
 gone: this machine's egress proxy denies sg.jobstreet.com (HTTP 403), so a
 local browser can never load JobStreet here, while an agent-driven browser
 (e.g. Muse's cloud browser for JobStreet, or Playwright MCP / cloud browser
-for Maukerja) reaches it fine. There is no library or CLI the tool uses to
-drive the browser — it is driven by the agent through the browser task — so
-this module is the *contract* between the tool and that browser task:
+for Maukerja and Indeed) reaches it fine. Multi-page Indeed scrapes run in
+a persistent browser profile where the user signs into their own Indeed
+account directly in the visible browser window when Indeed shows its
+page-2 sign-in wall. There is no library or CLI the tool uses to drive the
+browser — it is driven by the agent through the browser task — so this
+module is the *contract* between the tool and that browser task:
 
 1. :func:`build_scrape_brief` produces the exact task text the browser runs:
-   search URL, page count, site-specific per-listing instructions (JobStreet
-   or Maukerja), and the record schema. The brief is the reproducible scrape
-   definition.
+   search URL, page count, site-specific per-listing instructions (JobStreet,
+   Maukerja, or Indeed), and the record schema. The brief is the reproducible
+   scrape definition.
 2. The browser returns the records as a JSON array.
 3. :func:`import_browser_records` validates those records
    (:func:`validate_records`), writes them as JSONL + JSON in the format
@@ -37,11 +40,11 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Literal, TypedDict
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from .util import SupportedJobSite, detect_job_site, extract_job_id
+from .util import SG_INDEED_HOSTS, SupportedJobSite, detect_job_site, extract_job_id
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +52,11 @@ DEFAULT_URL = "https://sg.jobstreet.com/AI-jobs/full-time?pos=1&source=RECENT"
 MAUKERJA_DEFAULT_URL = (
     "https://www.maukerja.my/en/jobsearch/ai-jobs-in-singapore?created=now-1d"
 )
+INDEED_DEFAULT_URL = "https://sg.indeed.com/jobs?q=AI&l=Singapore&fromage=1"
 SITE_DEFAULT_URLS: dict[SupportedJobSite, str] = {
     "jobstreet": DEFAULT_URL,
     "maukerja": MAUKERJA_DEFAULT_URL,
+    "indeed": INDEED_DEFAULT_URL,
 }
 
 _MAUKERJA_BRIEF_NOTES = (
@@ -88,6 +93,83 @@ _MAUKERJA_BRIEF_NOTES = (
     "auto-opens its first listing in the detail pane, still record every "
     "card in order.\n"
 )
+
+_INDEED_MULTIPAGE_AUTH_NOTE = (
+    "- Authentication (persistent browser profile): Page 1 (~15-16 listings) "
+    "is accessible without signing in, but clicking Next page redirects "
+    "unauthenticated sessions to secure.indeed.com/auth "
+    '(branding=page-two-signin: "To see more than one page of jobs, create an '
+    'account or sign in"). Run in a persistent browser profile so sign-in '
+    "persists across runs. If the profile is not signed in yet and you hit "
+    "the sign-in wall, pause and ask the user to sign in to their own Indeed "
+    "account directly in the visible browser window, then resume once the "
+    "search results page loads. Never enter credentials autonomously, never "
+    "attempt to bypass the sign-in wall, and never attempt to solve or bypass "
+    "any CAPTCHA or anti-bot challenge.\n"
+)
+
+_INDEED_SINGLE_PAGE_AUTH_NOTE = (
+    "- Authentication: Page 1 (~15-16 listings) loads without signing in "
+    "(an already signed-in persistent browser profile also works). If an "
+    "unexpected sign-in wall or CAPTCHA/anti-bot challenge appears, pause and "
+    "report it to the user rather than attempting to bypass or solve it.\n"
+)
+
+_INDEED_COMMON_BRIEF_NOTES = (
+    '- The OneTrust cookie dialog (dialog "Privacy") does not block card '
+    "clicks; leave it as-is or reject optional cookies.\n"
+    "- Each listing card exposes its title link as a.jcs-JobTitle[data-jk] "
+    '(in accessibility snapshots, button "full details of <Title>").\n'
+    "- Build job_url from the card's data-jk attribute on the same host: "
+    "https://<host>/viewjob?jk=<jk> (e.g. "
+    "https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655). Do NOT record the "
+    "/rc/clk?... or /pagead/clk?... tracking redirect href, and do NOT "
+    "record the search-page address bar URL containing ?vjk=...\n"
+    "- Clicking a card updates ?vjk=<jk> and reloads the right-hand detail "
+    "pane (#jobsearch-ViewjobPaneWrapper) asynchronously using Indeed's React "
+    'Native Web layout ([data-testid="rnvj-content-layer"], not legacy '
+    '#jobDescriptionText). Wait until [data-testid="vj-job-title"] updates to '
+    "match the clicked card before reading it.\n"
+    '- Read title from [data-testid="vj-job-title"]. Read company from the '
+    'employer name inside [data-testid="company-info-metadata"] (excluding '
+    'any appended star rating such as "· 3.5"), falling back to the card\'s '
+    '[data-testid="company-name"].\n'
+    '- Read location from [data-testid="company-info-metadata"] or '
+    '[data-testid="structured-job-summary"], falling back to the card\'s '
+    '[data-testid="text-location"].\n'
+    '- Read salary from [data-testid="structured-job-summary"] (e.g. '
+    '"$3,300 - $3,800 a month", excluding trailing tags like "Performance '
+    'evaluation"), or record "Pay information not provided" / "Not Disclosed" '
+    "when none is shown.\n"
+    "- Read work_type from the employment type chip inside "
+    '[data-testid="structured-job-summary"] (e.g. "Full-time", "Contract"), '
+    "comma-separated if multiple, or null when omitted.\n"
+    "- Set role_classification to null (Indeed does not display a "
+    "classification field; do not omit the field).\n"
+    "- Extract description as the full innerText of the description section "
+    'container holding [data-testid="vj-job-description-heading"] (excluding '
+    'the "Full job description" heading itself); there is no "Read More" '
+    "gate.\n"
+    '- Do NOT click "Apply on company site" or "Save job" — they trigger '
+    "sign-in or external application redirects.\n"
+    "- Each page auto-opens its first listing in the detail pane; still "
+    "record every card in order.\n"
+    '- Paginate with the "Next page" link '
+    '([data-testid="pagination-page-next"]) and stop when it disappears (or '
+    "when the requested page count is reached). Indeed may advance with "
+    "start=10 while displaying ~15-16 cards per page, so adjacent pages can "
+    "overlap; record every card in order and let import/ingest deduplicate "
+    "by jk.\n"
+)
+
+
+def _build_indeed_brief_notes(needs_auth_for_pagination: bool) -> str:
+    auth_note = (
+        _INDEED_MULTIPAGE_AUTH_NOTE
+        if needs_auth_for_pagination
+        else _INDEED_SINGLE_PAGE_AUTH_NOTE
+    )
+    return f"Indeed-specific instructions:\n{auth_note}{_INDEED_COMMON_BRIEF_NOTES}"
 
 
 class ValidationIssue(TypedDict):
@@ -139,7 +221,7 @@ class ScrapedJobRecord(BaseModel):
     salary: str | None = Field(
         description=(
             'the salary shown for the listing, or "Not Disclosed" / '
-            '"Undisclosed" if none is shown'
+            '"Undisclosed" / "Pay information not provided" if none is shown'
         )
     )
     work_type: str | None = Field(description='e.g. "Full time"')
@@ -149,8 +231,9 @@ class ScrapedJobRecord(BaseModel):
     job_url: str = Field(
         description=(
             "the listing's full canonical link "
-            "(e.g. https://sg.jobstreet.com/job/<id>... or "
-            "https://www.maukerja.my/en/job/<id>-<slug>)"
+            "(e.g. https://sg.jobstreet.com/job/<id>..., "
+            "https://www.maukerja.my/en/job/<id>-<slug>, or "
+            "https://sg.indeed.com/viewjob?jk=<jk>)"
         )
     )
     description: str | None = Field(
@@ -174,7 +257,8 @@ class ScrapedJobRecord(BaseModel):
     def _valid_job_url(cls, value: str) -> str:
         if _parse_job_url(value) is None:
             raise ValueError(
-                f"is not a supported JobStreet or Maukerja job link: {value!r}"
+                "is not a supported JobStreet, Maukerja, or Indeed job link: "
+                f"{value!r}"
             )
         return value
 
@@ -188,27 +272,62 @@ def build_scrape_brief(
 ) -> str:
     """Build the exact task text the browser runs for a scrape.
 
-    Supports both JobStreet and Maukerja search URLs (auto-detected from
+    Supports JobStreet, Maukerja, and Indeed search URLs (auto-detected from
     ``target_url``). ``max_pages`` of 0 or None means "all pages, until
-    pagination ends". The brief is deterministic for a given URL and page
-    count, so a scrape is reproducible from the brief alone.
+    pagination ends". For multi-page Indeed scrapes, the brief instructs the
+    browser task to run in a persistent browser profile so the user can sign
+    in directly when Indeed presents its page-2 authentication wall. The brief
+    is deterministic for a given URL and page count, so a scrape is
+    reproducible from the brief alone.
     """
     if max_pages is not None and max_pages < 0:
         raise ValueError(f"max_pages must be >= 0 or None, got {max_pages}")
     site = detect_site(target_url)
     if site is None:
         raise ValueError(
-            "Unsupported search URL (expected an https JobStreet or Maukerja "
-            f"URL): {target_url!r}"
+            "Unsupported search URL (expected an https JobStreet, Maukerja, "
+            f"or Indeed URL): {target_url!r}"
         )
 
     clean_url = target_url.strip()
+    auth_rule = (
+        "Do not sign in, do not apply to anything, do not go beyond the "
+        "requested pages."
+    )
     if site == "maukerja":
         header = "Scrape Maukerja search results in the browser."
         unlimited_pages = (
             'all pages, until the "Go to next page" button is disabled or disappears'
         )
         site_notes = f"\n{_MAUKERJA_BRIEF_NOTES}"
+    elif site == "indeed":
+        parsed_url = urlparse(clean_url)
+        host = parsed_url.netloc.lower()
+        header = (
+            "Scrape Indeed Singapore search results in a persistent browser profile."
+            if host in SG_INDEED_HOSTS
+            else "Scrape Indeed search results in a persistent browser profile."
+        )
+        unlimited_pages = 'all pages, until the "Next page" link disappears'
+        starts_after_first_page = any(
+            val.isdigit() and int(val) > 0
+            for val in parse_qs(parsed_url.query).get("start", ())
+        )
+        needs_auth_for_pagination = max_pages != 1 or starts_after_first_page
+        if needs_auth_for_pagination:
+            auth_rule = (
+                "Use an authenticated Indeed session (persistent browser "
+                "profile) when accessing pages past page 1 — if redirected to "
+                "sign in, pause for the user to sign in directly in the "
+                "visible browser window. Do not apply to anything, do not go "
+                "beyond the requested pages."
+            )
+        else:
+            auth_rule = (
+                "Do not sign in (page 1 does not require authentication), do "
+                "not apply to anything, do not go beyond the requested pages."
+            )
+        site_notes = f"\n{_build_indeed_brief_notes(needs_auth_for_pagination)}"
     else:
         host = urlparse(clean_url).netloc.lower()
         header = (
@@ -231,9 +350,7 @@ def build_scrape_brief(
         f"Pages to scrape: {pages}\n"
         "\n"
         "For each search-results page, open every job listing card one by "
-        "one, wait for the detail pane to load, and record the job. Do not "
-        "sign in, do not apply to anything, do not go beyond the requested "
-        "pages.\n"
+        f"one, wait for the detail pane to load, and record the job. {auth_rule}\n"
         f"{site_notes}"
         "\n"
         "For each job record exactly these fields:\n"

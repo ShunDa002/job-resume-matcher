@@ -3,8 +3,10 @@ import re
 from urllib.parse import urlparse
 from .models import JobRecord, Salary
 from .util import (
+    INDEED_HOST_RE,
     JOBSTREET_HOST_RE,
     MAUKERJA_HOST_RE,
+    SG_INDEED_HOSTS,
     extract_job_id,
     extract_url,
     normalize_key,
@@ -32,7 +34,14 @@ def _normalize_employment_type(value:str)->str:
     return normalize_key(value)
 
 def parse_salary(value:str|None)->Salary:
-    if not value or normalize_text(value).lower() in {"not disclosed","undisclosed","","n/a"}: return Salary()
+    if not value or normalize_text(value).lower() in {
+        "not disclosed",
+        "undisclosed",
+        "pay information not provided",
+        "not provided",
+        "",
+        "n/a",
+    }: return Salary()
     text=normalize_text(value)
     lower=text.lower()
     nums=[float(x.replace(",","")) for x in re.findall(r"(?:\$|sgd\s*|myr\s*|rm\s*)?([0-9][0-9,]*(?:\.[0-9]+)?)",text,re.I)]
@@ -67,6 +76,10 @@ def normalize_job(raw:dict)->JobRecord:
             raw_source="jobstreet"
         elif MAUKERJA_HOST_RE.match(host):
             raw_source="maukerja"
+        elif host in SG_INDEED_HOSTS:
+            raw_source="indeed_sg"
+        elif INDEED_HOST_RE.match(host):
+            raw_source="indeed"
         else:
             raw_source="unknown"
     source=normalize_key(raw_source)
@@ -84,14 +97,14 @@ def normalize_job(raw:dict)->JobRecord:
     else:
         combined=f"{location_text or ''} {url or ''} {source}".lower()
         if any(k in combined for k in (
-            "singapore","sg.jobstreet","_sg",".sg",
+            "singapore","sg.jobstreet","sg.indeed","_sg",".sg",
             "west region","central region","east region","north region","north-east region",
             "outram","queenstown","pasir ris","changi",
             "tuas","jurong","raffles place","bukit batok","pasir panjang",
             "rochor","marine parade","toa payoh","kaki bukit","chinatown","braddell"
         )):
             country="SG"
-        elif any(k in combined for k in ("malaysia","my.jobstreet","_my",".my","kuala lumpur","johor","penang","selangor")):
+        elif any(k in combined for k in ("malaysia","my.jobstreet","my.indeed","_my",".my","kuala lumpur","johor","penang","selangor")):
             country="MY"
         else:
             country="SG"

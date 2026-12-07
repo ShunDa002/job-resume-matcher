@@ -43,7 +43,7 @@ def ingest_jobs(input:str=typer.Option(...),db:str=typer.Option("data/work/jobma
 
 @app.command("scrape-jobs")
 def scrape_jobs(
-    url: str = typer.Option(DEFAULT_SCRAPE_URL, "--url", help="JobStreet or Maukerja search URL to scrape"),
+    url: str = typer.Option(DEFAULT_SCRAPE_URL, "--url", help="JobStreet, Maukerja, or Indeed search URL to scrape"),
     max_pages: int = typer.Option(1, "--max-pages", min=0, help="Pages to scrape; 0 means no limit"),
     output: str = typer.Option("data/input/jobstreet_ai_jobs.jsonl", "--output", help="JSONL output path for --import (a .json copy is written alongside it)"),
     brief_file: str = typer.Option(None, "--brief-file", help="Also write the browser task brief to this file"),
@@ -51,13 +51,13 @@ def scrape_jobs(
     ingest: bool = typer.Option(False, "--ingest", help="Also ingest the imported jobs into the database (with --import)"),
     db: str = typer.Option("data/work/jobmatcher.db", "--db"),
 ):
-    """Scrape JobStreet or Maukerja listings via an agent-driven browser.
+    """Scrape JobStreet, Maukerja, or Indeed listings via an agent-driven browser.
 
     Scraping runs outside the Python package in an agent-driven browser
     (no local Playwright dependency is imported). Without --import, this
-    prints the browser task brief tailored to the target site (JobStreet
-    or Maukerja): run that brief in the browser, save the JSON array it
-    returns, and bring it back with --import. With --import, the returned
+    prints the browser task brief tailored to the target site (JobStreet,
+    Maukerja, or Indeed): run that brief in the browser, save the JSON array
+    it returns, and bring it back with --import. With --import, the returned
     records are validated and written as <output> (.jsonl) plus the
     converted .json, in the format `ingest-jobs` accepts; --ingest also
     stores them in the database.

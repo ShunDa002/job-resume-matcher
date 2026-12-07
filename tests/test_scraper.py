@@ -44,6 +44,21 @@ def _maukerja_record(**overrides):
     return rec
 
 
+def _indeed_record(**overrides):
+    rec = {
+        "page": 1, "page_job_index": 1, "total_job_index": 1,
+        "title": "AI/ML Engineer", "company": "OPERVA AI PTE. LTD.",
+        "location": "Singapore",
+        "salary": "$3,300 - $3,800 a month",
+        "work_type": "Full-time",
+        "role_classification": None,
+        "job_url": "https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655",
+        "description": "Train, test and improve computer vision models on AWS.",
+    }
+    rec.update(overrides)
+    return rec
+
+
 # --- convert_jsonl_to_json ------------------------------------------------
 
 def test_convert_jsonl_to_json(tmp_path):
@@ -136,12 +151,77 @@ def test_build_scrape_brief_non_sg_jobstreet_header():
     assert "2 page(s)" in brief
 
 
+def test_build_scrape_brief_indeed_single_page_multipage_and_offset():
+    single = scraper_mod.build_scrape_brief(
+        target_url=scraper_mod.INDEED_DEFAULT_URL,
+        max_pages=1,
+    )
+    assert single.startswith(
+        "Scrape Indeed Singapore search results in a persistent browser profile."
+    )
+    assert scraper_mod.INDEED_DEFAULT_URL in single
+    assert "1 page(s)" in single
+    assert "Do not sign in (page 1 does not require authentication)" in single
+    assert "a.jcs-JobTitle[data-jk]" in single
+    assert "https://<host>/viewjob?jk=<jk>" in single
+    assert 'data-testid="vj-job-title"' in single
+    assert 'data-testid="company-info-metadata"' in single
+    assert 'data-testid="structured-job-summary"' in single
+    assert 'data-testid="vj-job-description-heading"' in single
+    assert 'data-testid="pagination-page-next"' in single
+    assert "Pay information not provided" in single
+    for name, info in scraper_mod.ScrapedJobRecord.model_fields.items():
+        assert f"- {name}: {info.description}" in single
+    assert scraper_mod.build_scrape_brief(
+        target_url=scraper_mod.INDEED_DEFAULT_URL,
+        max_pages=1,
+    ) == single
+
+    multi = scraper_mod.build_scrape_brief(
+        target_url=scraper_mod.INDEED_DEFAULT_URL,
+        max_pages=3,
+    )
+    assert "3 page(s)" in multi
+    assert "Do not sign in" not in multi
+    assert "secure.indeed.com/auth" in multi
+    assert "page-two-signin" in multi
+    assert "pause and ask the user to sign in" in multi
+
+    unlimited = scraper_mod.build_scrape_brief(
+        target_url=scraper_mod.INDEED_DEFAULT_URL,
+        max_pages=0,
+    )
+    assert 'all pages, until the "Next page" link disappears' in unlimited
+    assert "Do not sign in" not in unlimited
+    assert "page-two-signin" in unlimited
+
+    offset_single = scraper_mod.build_scrape_brief(
+        target_url="https://sg.indeed.com/jobs?q=AI&l=Singapore&fromage=1&start=10",
+        max_pages=1,
+    )
+    assert "1 page(s)" in offset_single
+    assert "Do not sign in" not in offset_single
+    assert "page-two-signin" in offset_single
+
+    non_sg = scraper_mod.build_scrape_brief(
+        target_url="https://malaysia.indeed.com/jobs?q=AI",
+        max_pages=2,
+    )
+    assert non_sg.startswith(
+        "Scrape Indeed search results in a persistent browser profile."
+    )
+
+
 def test_build_scrape_brief_rejects_unsupported_url():
     for bad_url in (
         "https://example.com/jobs",
         "http://www.maukerja.my/en/jobsearch/ai-jobs-in-singapore",
         "https://www.maukerja.my.evil.com/en/jobsearch/ai",
         "http://sg.jobstreet.com/AI-jobs",
+        "http://sg.indeed.com/jobs?q=AI&l=Singapore",
+        "https://sg.indeed.com.evil.com/jobs?q=AI",
+        "https://evil.indeed.com/jobs?q=AI",
+        "https://secure.indeed.com/auth?co=SG",
     ):
         with pytest.raises(ValueError, match="Unsupported search URL"):
             scraper_mod.build_scrape_brief(target_url=bad_url)
@@ -261,6 +341,40 @@ def test_validate_records_maukerja_url_validation():
     assert all(i["severity"] == "error" for i in issues)
 
 
+def test_validate_records_indeed_url_validation():
+    valid_urls = [
+        "https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655",
+        "https://sg.indeed.com/viewjob/?jk=022c5bfb80edb53b",
+        "https://sg.indeed.com/viewjob?jk=0c7b07842a9d8d67&from=serp&vjs=3#top",
+        "https://www.indeed.com/viewjob?jk=3e4fef1aa71c4b3d",
+        "https://indeed.com/viewjob?jk=1ddd9f11801122ed",
+        "https://malaysia.indeed.com/viewjob?jk=bf6246d6791d8df1",
+        "https://www.indeed.com.sg/viewjob?jk=a1b2c3d4e5f60708",
+    ]
+    invalid_urls = [
+        "http://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655",
+        "https://sg.indeed.com.evil.com/viewjob?jk=bf150ad2a8e4a655",
+        "https://evil.indeed.com/viewjob?jk=bf150ad2a8e4a655",
+        "https://secure.indeed.com/viewjob?jk=bf150ad2a8e4a655",
+        "https://user@sg.indeed.com/viewjob?jk=bf150ad2a8e4a655",
+        "https://sg.indeed.com/jobs?q=AI&l=Singapore&fromage=1&vjk=bf150ad2a8e4a655",
+        "https://sg.indeed.com/rc/clk?jk=bf150ad2a8e4a655&vjs=3",
+        "https://sg.indeed.com/viewjob",
+        "https://sg.indeed.com/viewjob?jk=",
+        "https://sg.indeed.com/viewjob?jk=aaa&jk=bbb",
+        "https://sg.indeed.com/viewjob?jk=bad-id",
+        "https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655%0A",
+        "https://sg.indeed.com/viewjob/apply?jk=bf150ad2a8e4a655",
+        "https://sg.indeed.com/viewjob;foo=1?jk=bf150ad2a8e4a655",
+        "https://sg.indeed.com/job/12345",
+    ]
+    records = [_indeed_record(job_url=u) for u in valid_urls + invalid_urls]
+    kept, issues = scraper_mod.validate_records(records)
+    assert [r["job_url"] for r in kept] == valid_urls
+    assert [i["index"] for i in issues] == list(range(len(valid_urls), len(records)))
+    assert all(i["severity"] == "error" for i in issues)
+
+
 def test_validate_records_mixed_sites_and_duplicate_scoping():
     records = [
         _record(job_url="https://sg.jobstreet.com/job/12345"),
@@ -284,14 +398,32 @@ def test_validate_records_mixed_sites_and_duplicate_scoping():
             total_job_index=5,
             job_url="https://www.maukerja.my/en/job/K5ZZKZSSY4-ai-ml-engineer",
         ),
+        _indeed_record(
+            page_job_index=6,
+            total_job_index=6,
+            job_url="https://sg.indeed.com/viewjob?jk=12345",
+        ),
+        _indeed_record(
+            page_job_index=7,
+            total_job_index=7,
+            job_url="https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655",
+        ),
+        _indeed_record(
+            page_job_index=8,
+            total_job_index=8,
+            job_url="https://sg.indeed.com/viewjob/?jk=bf150ad2a8e4a655&from=share",
+        ),
     ]
     kept, issues = scraper_mod.validate_records(records)
-    assert len(kept) == 5
-    # Only record 3 duplicates record 2; cross-site 12345 and different-case IDs do not collide.
-    assert len(issues) == 1
+    assert len(kept) == 8
+    # Only record 3 duplicates 2 and record 7 duplicates 6; cross-site 12345 and different-case IDs do not collide.
+    assert len(issues) == 2
     assert issues[0]["index"] == 3
     assert issues[0]["severity"] == "warning"
     assert "k5zZKZSsy4" in issues[0]["message"]
+    assert issues[1]["index"] == 7
+    assert issues[1]["severity"] == "warning"
+    assert "bf150ad2a8e4a655" in issues[1]["message"]
 
 
 # --- import_browser_records -----------------------------------------------
@@ -495,6 +627,90 @@ def test_maukerja_scraper_record_ingests(tmp_path):
     assert job.salary.currency == "SGD"
     assert job.salary.minimum == 3300.0
     assert job.salary.maximum == 3300.0
+    assert job.salary.period == "month"
+    assert job.employment_type == "full_time"
+    assert job.location_country_code == "SG"
+
+    db = tmp_path / "x.db"
+    init_db(db)
+    upsert_job(db, job)
+    assert len(get_jobs(str(db))) == 1
+
+
+def test_scrape_jobs_command_indeed_brief():
+    from typer.testing import CliRunner
+    from jobmatcher.cli import app
+
+    r = CliRunner().invoke(
+        app,
+        ["scrape-jobs", "--url", scraper_mod.INDEED_DEFAULT_URL, "--max-pages", "3"],
+    )
+    assert r.exit_code == 0, r.output
+    assert "Scrape Indeed Singapore search results in a persistent browser profile." in r.output
+    assert "3 page(s)" in r.output
+    assert "page-two-signin" in r.output
+
+
+def test_scrape_jobs_import_ingests_mixed_sites_including_indeed(tmp_path):
+    from typer.testing import CliRunner
+    from jobmatcher.cli import app
+
+    src = tmp_path / "mixed_all.json"
+    src.write_text(
+        json.dumps([
+            _record(),
+            _maukerja_record(page_job_index=2, total_job_index=2),
+            _indeed_record(page_job_index=3, total_job_index=3),
+            _indeed_record(
+                page=2,
+                page_job_index=1,
+                total_job_index=4,
+                job_url="https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655&from=serp",
+            ),
+            _indeed_record(
+                page=2,
+                page_job_index=2,
+                total_job_index=5,
+                title="Senior AI Engineer",
+                company="Zurich Insurance",
+                location="Singapore",
+                salary="Pay information not provided",
+                work_type=None,
+                job_url="https://sg.indeed.com/viewjob?jk=0c7b07842a9d8d67",
+            ),
+        ]),
+        encoding="utf-8",
+    )
+    out = tmp_path / "jobs.jsonl"
+    db = tmp_path / "x.db"
+    r = CliRunner().invoke(
+        app,
+        ["scrape-jobs", "--import", str(src), "--output", str(out), "--ingest", "--db", str(db)],
+    )
+    assert r.exit_code == 0, r.output
+    assert '"kept": 5' in r.output
+    stored = get_jobs(str(db))
+    assert {j.job_id for j in stored} == {
+        "jobstreet_sg-95952409",
+        "maukerja-k5zZKZSsy4",
+        "indeed_sg-bf150ad2a8e4a655",
+        "indeed_sg-0c7b07842a9d8d67",
+    }
+
+
+def test_indeed_scraper_record_ingests(tmp_path):
+    record = _indeed_record(
+        job_url="https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655&from=share"
+    )
+    job = normalize_job(record)
+    assert job.job_id == "indeed_sg-bf150ad2a8e4a655"
+    assert job.source == "indeed_sg"
+    assert job.source_job_id == "bf150ad2a8e4a655"
+    assert job.source_url == "https://sg.indeed.com/viewjob?jk=bf150ad2a8e4a655"
+    assert job.salary.disclosed is True
+    assert job.salary.currency == "SGD"
+    assert job.salary.minimum == 3300.0
+    assert job.salary.maximum == 3800.0
     assert job.salary.period == "month"
     assert job.employment_type == "full_time"
     assert job.location_country_code == "SG"
