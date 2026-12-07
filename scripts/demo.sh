@@ -63,27 +63,18 @@ cp examples/muse-jobs-extraction.json \
 # 9. Validate Muse's job extraction and commit it
 jobmatch apply-jobs --db data/work/jobmatcher.db --run "$RUN_ID"
 
-# 10. Calculate matches (deterministic, no LLM calls)
+# 10. Calculate matches and export both CSV report & summary in one pass
 jobmatch match \
   --candidate-id candidate-demo \
-  --db data/work/jobmatcher.db
-
-# 11. Generate JSON and CSV reports
-jobmatch report \
-  --candidate-id candidate-demo \
   --db data/work/jobmatcher.db \
-  --output data/output/results.json
+  --report-output data/output/results.csv \
+  --summary-output data/output/match-summary.csv
 
+# 11. Standalone CSV report and summary commands (CSV-only)
 jobmatch report \
   --candidate-id candidate-demo \
   --db data/work/jobmatcher.db \
   --output data/output/results.csv
-
-# 12. Generate readable summary in JSON and CSV
-jobmatch summarize \
-  --candidate-id candidate-demo \
-  --db data/work/jobmatcher.db \
-  --output data/output/match-summary.json
 
 jobmatch summarize \
   --candidate-id candidate-demo \

@@ -2,10 +2,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import typer
-from .db import init_db,upsert_candidate,upsert_job
+from .db import get_jobs,init_db,upsert_candidate,upsert_job
 from .models import CandidateProfile
 from .normalize import normalize_job
-from .report import write_report
+from .report import (
+    DEFAULT_REPORT_OUTPUT,
+    DEFAULT_SUMMARY_OUTPUT,
+    ensure_csv_path,
+    write_report,
+)
 from .scraper import (
     DEFAULT_URL as DEFAULT_SCRAPE_URL,
     _import_with_records,
@@ -30,6 +35,13 @@ def _base() -> Path:
     """Repo root for prompts/schemas: the cwd when run from the repo,
     otherwise the package location (e.g. tests run from a temp dir)."""
     return Path.cwd() if (Path.cwd() / "schemas").exists() else ROOT
+
+def _validate_csv_output(output: str) -> Path:
+    """Validate a CLI output path is .csv or abort with a Typer parameter error."""
+    try:
+        return ensure_csv_path(output)
+    except ValueError as e:
+        raise typer.BadParameter(str(e))
 
 @app.command("init-db")
 def init_database(db:str=typer.Option("data/work/jobmatcher.db")):
@@ -91,12 +103,73 @@ def ingest_candidate(input:str=typer.Option(...),db:str=typer.Option("data/work/
     init_db(db); raw=json.loads(Path(input).read_text(encoding="utf-8")); c=CandidateProfile.model_validate(raw); upsert_candidate(db,c,sha256_data(c.model_dump(mode="json"))); typer.echo(f"Ingested {c.candidate_id}")
 
 @app.command("match")
-def match(candidate_id:str=typer.Option(...),db:str=typer.Option("data/work/jobmatcher.db")):
-    run_key,results=run_match(db,candidate_id); typer.echo(json.dumps({"run_key":run_key,"jobs":len(results),"results":[{"rank":i+1,"job_id":r.job_id,"eligibility":r.eligibility_status.value,"score":r.scores.final_match_score if r.scores else None} for i,r in enumerate(results)]},indent=2))
+def match(
+    candidate_id: str = typer.Option(..., "--candidate-id", help="Candidate identifier"),
+    db: str = typer.Option("data/work/jobmatcher.db", "--db", help="SQLite database path"),
+    report_output: str = typer.Option(
+        DEFAULT_REPORT_OUTPUT,
+        "--report-output",
+        help="Detailed CSV report output path (must end with .csv)",
+    ),
+    summary_output: str = typer.Option(
+        DEFAULT_SUMMARY_OUTPUT,
+        "--summary-output",
+        help="Summary CSV output path (must end with .csv)",
+    ),
+    no_export: bool = typer.Option(
+        False,
+        "--no-export",
+        help="Skip writing the report and summary CSV files",
+    ),
+):
+    """Run deterministic matching and export both CSV report and summary by default."""
+    _validate_csv_output(report_output)
+    _validate_csv_output(summary_output)
+    run_key, results = run_match(db, candidate_id)
+    exported_report: str | None = None
+    exported_summary: str | None = None
+    if not no_export:
+        jobs = get_jobs(db)
+        write_report(results, report_output, jobs=jobs)
+        write_summary(build_summary(results, jobs), summary_output)
+        exported_report = report_output
+        exported_summary = summary_output
+    typer.echo(
+        json.dumps(
+            {
+                "run_key": run_key,
+                "jobs": len(results),
+                "report_csv": exported_report,
+                "summary_csv": exported_summary,
+                "results": [
+                    {
+                        "rank": i + 1,
+                        "job_id": r.job_id,
+                        "eligibility": r.eligibility_status.value,
+                        "score": r.scores.final_match_score if r.scores else None,
+                    }
+                    for i, r in enumerate(results)
+                ],
+            },
+            indent=2,
+        )
+    )
 
 @app.command("report")
-def report(candidate_id:str=typer.Option(...),db:str=typer.Option("data/work/jobmatcher.db"),output:str=typer.Option(...)):
-    _,results=run_match(db,candidate_id); write_report(results,output); typer.echo(f"Wrote {output}")
+def report(
+    candidate_id: str = typer.Option(..., "--candidate-id", help="Candidate identifier"),
+    db: str = typer.Option("data/work/jobmatcher.db", "--db", help="SQLite database path"),
+    output: str = typer.Option(
+        DEFAULT_REPORT_OUTPUT,
+        "--output",
+        help="Detailed CSV report output path (must end with .csv)",
+    ),
+):
+    """Export detailed match results to CSV (only .csv format is supported)."""
+    _validate_csv_output(output)
+    _, results = run_match(db, candidate_id)
+    write_report(results, output, jobs=get_jobs(db))
+    typer.echo(f"Wrote {output}")
 
 @app.command("prepare-jobs")
 def prepare_jobs_cmd(
@@ -136,6 +209,18 @@ def apply_jobs_cmd(
     except FileNotFoundError as e:
         raise typer.BadParameter(str(e))
     typer.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+    if (
+        summary["completed"]
+        and not summary["needs_repair"]
+        and not summary["awaiting_muse"]
+        and not summary["failed"]
+    ):
+        typer.echo(
+            f"Next: run `jobmatch match --candidate-id <candidate-id> --db {db}` "
+            f"to score jobs and write CSV report ({DEFAULT_REPORT_OUTPUT}) "
+            f"and summary ({DEFAULT_SUMMARY_OUTPUT}).",
+            err=True,
+        )
 
 @app.command("extraction-status")
 def extraction_status_cmd(
@@ -297,15 +382,25 @@ def ingest_resume(
     init_db(db)
     upsert_candidate(db, candidate, sha256_data(candidate.model_dump(mode="json")))
     typer.echo(f"Ingested {candidate_id} from {resume}")
+    typer.echo(
+        f"Next: run `jobmatch match --candidate-id {candidate_id} --db {db}` "
+        f"to score jobs and write CSV report ({DEFAULT_REPORT_OUTPUT}) "
+        f"and summary ({DEFAULT_SUMMARY_OUTPUT}).",
+        err=True,
+    )
 
 @app.command("summarize")
 def summarize(
     candidate_id: str = typer.Option(..., "--candidate-id", help="Candidate identifier"),
     db: str = typer.Option("data/work/jobmatcher.db", "--db", help="SQLite database path"),
-    output: str = typer.Option(..., "--output", help="Summary output path (.json or .csv)"),
+    output: str = typer.Option(
+        DEFAULT_SUMMARY_OUTPUT,
+        "--output",
+        help="Summary CSV output path (must end with .csv)",
+    ),
 ):
-    from .db import get_jobs
-
+    """Export readable match summary to CSV (only .csv format is supported)."""
+    _validate_csv_output(output)
     _, results = run_match(db, candidate_id)
     rows = build_summary(results, get_jobs(db))
     write_summary(rows, output)

@@ -47,6 +47,8 @@ def test_prepare_and_ingest_resume_cli(tmp_path, monkeypatch):
     ])
     assert res.exit_code == 0, res.output
     assert "Ingested cand-test-01" in res.output
+    assert "results.csv" in res.stderr
+    assert "match-summary.csv" in res.stderr
     cand = get_candidate(str(db), "cand-test-01")
     assert cand.candidate_id == "cand-test-01"
     assert cand.skills[0].skill_id == "python"

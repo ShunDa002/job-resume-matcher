@@ -111,6 +111,8 @@ def test_cli_prepare_apply_and_status(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     parsed = json.loads(result.stdout)
     assert parsed["completed"] == [job.job_id]
+    assert "results.csv" in result.stderr
+    assert "match-summary.csv" in result.stderr
 
     status_result = runner.invoke(app, ["extraction-status", "--run", run_id])
     assert status_result.exit_code == 0

@@ -39,7 +39,7 @@ There are no external agent CLIs, no API keys, and no model calls in this codeba
                               │
                               ▼
                   [Deterministic Ranking & Reports]
-                    - JSON and CSV output
+                    - CSV-only output (UTF-8-SIG, Excel-safe)
                     - Stable tie-breaking
 ```
 
@@ -128,15 +128,11 @@ jobmatch init-db --db data/work/jobmatcher.db
 jobmatch ingest-jobs --input data/input/jobs_1.json --db data/work/jobmatcher.db
 jobmatch ingest-candidate --input examples/candidate.json --db data/work/jobmatcher.db
 
-# Run deterministic matching
+# Run deterministic matching (writes results.csv and match-summary.csv by default)
 jobmatch match --candidate-id candidate-001 --db data/work/jobmatcher.db
 
-# Generate reports (JSON and CSV)
-jobmatch report --candidate-id candidate-001 --db data/work/jobmatcher.db --output data/output/results.json
+# Or regenerate standalone CSV reports (CSV-only; non-.csv paths are rejected)
 jobmatch report --candidate-id candidate-001 --db data/work/jobmatcher.db --output data/output/results.csv
-
-# Generate summary reports (JSON and CSV)
-jobmatch summarize --candidate-id candidate-001 --db data/work/jobmatcher.db --output data/output/match-summary.json
 jobmatch summarize --candidate-id candidate-001 --db data/work/jobmatcher.db --output data/output/match-summary.csv
 ```
 
@@ -333,60 +329,39 @@ jobmatch ingest-resume \
 
 ---
 
-## Readable Match Summary
+## CSV Reports & Match Summary
 
-The detailed `jobmatch report` output is intended for audits and programmatic processing. Use `jobmatch summarize` when you need a compact result containing only:
+Reports and summaries are **CSV-only** (`.csv`). Non-`.csv` output paths are rejected by the CLI and writers. Both files are encoded as `utf-8-sig` (Excel-friendly UTF-8 with BOM), sanitize leading formula characters (`=`, `+`, `-`, `@`), and join list fields with `"; "`.
 
-- `rank`
-- `job_id`
-- `eligibility`
-- `final_match_score`
-- `requirements`
-- `jobstreet_url`
+`jobmatch match` exports both files in a single pass by default (`data/output/results.csv` and `data/output/match-summary.csv`); pass `--no-export` to skip writing files, or `--report-output` / `--summary-output` to customize the `.csv` paths.
 
-### JSON summary
+### Standalone CSV report & summary
 
 ```bash
-jobmatch summarize \
+jobmatch report \
   --candidate-id candidate-001 \
   --db data/work/jobmatcher.db \
-  --output data/output/match-summary.json
-```
+  --output data/output/results.csv
 
-### CSV summary
-
-```bash
 jobmatch summarize \
   --candidate-id candidate-001 \
   --db data/work/jobmatcher.db \
   --output data/output/match-summary.csv
 ```
 
-The output format is selected from the file extension. A `.csv` path creates CSV; other extensions create formatted JSON.
+Both `--output` flags default to `data/output/results.csv` and `data/output/match-summary.csv`, respectively.
 
-Example JSON:
+- **Summary columns (`match-summary.csv`):** `rank`, `job_id`, `title`, `company`, `eligibility_status`, `final_match_score`, `assessment_confidence`, `technical_skills`, `tools_deployment`, `responsibility_alignment`, `career_level`, `education`, `domain`, `soft_skills`, `requirement_count`, `thin_evidence`, `requirements`, `job_url`
+- **Detailed report columns (`results.csv`):** `rank`, `job_id`, `title`, `company`, `eligibility_status`, `work_authorization_risk`, `final_match_score`, `pre_penalty_total`, `penalty`, `assessment_confidence`, `technical_skills`, `tools_deployment`, `responsibility_alignment`, `career_level`, `education`, `domain`, `soft_skills`, `requirement_count`, `thin_evidence`, `matched_requirements`, `missing_requirements`, `critical_gaps`, `eligibility_reasons`, `job_url`
 
-```json
-[
-  {
-    "rank": 1,
-    "job_id": "jobstreet_sg-95408528",
-    "eligibility": "CONDITIONALLY_ELIGIBLE",
-    "final_match_score": 93.69,
-    "assessment_confidence": 85.0,
-    "requirement_count": 4,
-    "thin_evidence": true,
-    "requirements": [
-      "Good grasp of Python [required, core, critical]",
-      "React or TypeScript (alternatives: react) [required, supporting]",
-      "Docker or Kubernetes (alternatives: kubernetes) [required, supporting]"
-    ],
-    "jobstreet_url": "https://sg.jobstreet.com/job/95408528"
-  }
-]
+Example CSV summary row:
+
+```csv
+rank,job_id,title,company,eligibility_status,final_match_score,assessment_confidence,technical_skills,tools_deployment,responsibility_alignment,career_level,education,domain,soft_skills,requirement_count,thin_evidence,requirements,job_url
+1,jobstreet_sg-95408528,AI Engineer,Example Pte Ltd,CONDITIONALLY_ELIGIBLE,93.69,85.0,95.0,90.0,92.0,100.0,100.0,80.0,90.0,3,True,"Good grasp of Python [required, core, critical]; React or TypeScript (alternatives: react) [required, supporting]; Docker or Kubernetes (alternatives: kubernetes) [required, supporting]",https://sg.jobstreet.com/job/95408528
 ```
 
-Hard-ineligible jobs have `null` for `final_match_score`. If a stored job has no requirements or URL, the command writes an empty requirements list or `null` URL rather than inventing data.
+Hard-ineligible and `INSUFFICIENT_INFORMATION` jobs have empty cells for score columns. If a stored job has no requirements or URL, the command writes an empty cell rather than inventing data.
 
 ## CLI Command Summary
 
@@ -401,9 +376,9 @@ Hard-ineligible jobs have `null` for `final_match_score`. If a stored job has no
 | `jobmatch prepare-jobs`     | Prepare Muse extraction bundles for uncached jobs                         |
 | `jobmatch apply-jobs`       | Validate Muse's job extractions and commit valid batches                  |
 | `jobmatch extraction-status`| Show Muse extraction run status (awaiting / needs repair / completed)     |
-| `jobmatch match`            | Run deterministic matching and print ranked results                       |
-| `jobmatch report`           | Export detailed match results to JSON or CSV                              |
-| `jobmatch summarize`        | Export consolidated match summary to JSON or CSV                          |
+| `jobmatch match`            | Run deterministic matching and export both CSV report and summary         |
+| `jobmatch report`           | Export detailed match results to CSV (default `data/output/results.csv`)  |
+| `jobmatch summarize`        | Export readable match summary to CSV (default `data/output/match-summary.csv`) |
 
 ---
 
